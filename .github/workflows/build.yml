@@ -18,6 +18,11 @@ jobs:
         with:
           gradle-version: 8.7
 
+      - name: Install NDK and CMake
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;26.1.10909125" "cmake;3.22.1" "platforms;android-34" "build-tools;34.0.0"
+
       - name: Build with Gradle
         id: build
         continue-on-error: true
@@ -26,7 +31,7 @@ jobs:
       - name: SHOW ERROR (copy this)
         if: steps.build.outcome == 'failure'
         run: |
-          grep -n -B2 -A12 -E "What went wrong|error:|e: |Duplicate class|FAILED" build.log | head -60
+          grep -n -B2 -A12 -E "What went wrong|error:|e: |Duplicate class|CMake Error" build.log | head -60
           exit 1
 
       - uses: actions/upload-artifact@v4
