@@ -19,7 +19,15 @@ jobs:
           gradle-version: 8.7
 
       - name: Build with Gradle
-        run: gradle assembleDebug --stacktrace
+        id: build
+        continue-on-error: true
+        run: gradle assembleDebug --stacktrace > build.log 2>&1
+
+      - name: SHOW ERROR (copy this)
+        if: steps.build.outcome == 'failure'
+        run: |
+          grep -n -B2 -A12 -E "What went wrong|error:|e: |Duplicate class|FAILED" build.log | head -60
+          exit 1
 
       - uses: actions/upload-artifact@v4
         with:
