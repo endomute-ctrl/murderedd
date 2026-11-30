@@ -149,21 +149,33 @@ class MainActivity : Activity() {
 
         root.addView(center, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
 
-        val tg = TelegramIcon(this).apply {
+        // Footer: Telegram icon + author, whole row opens the channel
+        val footer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             isClickable = true
+            addView(TelegramIcon(this@MainActivity), LinearLayout.LayoutParams(dpi(26f), dpi(26f)))
+            addView(TextView(this@MainActivity).apply {
+                text = "создатель : @spamblock7"
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+                letterSpacing = 0.03f
+                setPadding(dpi(10f), 0, 0, 0)
+            })
             setOnClickListener {
                 try {
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(TG_URL)))
+                    this@MainActivity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(TG_URL)))
                 } catch (_: Exception) {
                     Toast.makeText(this@MainActivity, "Не удалось открыть Telegram", Toast.LENGTH_SHORT).show()
                 }
             }
         }
-        root.addView(tg, FrameLayout.LayoutParams(dpi(40f), dpi(40f), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+        root.addView(footer, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
             setMargins(0, 0, 0, dpi(24f))
         })
 
-        listOf(title, center, tg).forEachIndexed { i, v ->
+        listOf(title, center, footer).forEachIndexed { i, v ->
             v.alpha = 0f; v.scaleX = 1.06f; v.scaleY = 1.06f
             v.animate().alpha(1f).scaleX(1f).scaleY(1f).setStartDelay(150L + i * 120L).setDuration(560).start()
         }
