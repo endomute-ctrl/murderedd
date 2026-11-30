@@ -23,10 +23,19 @@ jobs:
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
           $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;26.1.10909125" "cmake;3.22.1" "platforms;android-34" "build-tools;34.0.0"
 
+      - name: Enable AndroidX
+        run: |
+          touch gradle.properties
+          grep -q "android.useAndroidX" gradle.properties || echo "android.useAndroidX=true" >> gradle.properties
+          grep -q "android.enableJetifier" gradle.properties || echo "android.enableJetifier=true" >> gradle.properties
+          grep -q "org.gradle.jvmargs" gradle.properties || echo "org.gradle.jvmargs=-Xmx3g" >> gradle.properties
+          echo "--- gradle.properties ---"
+          cat gradle.properties
+
       - name: Build with Gradle
         id: build
         continue-on-error: true
-        run: gradle assembleDebug --stacktrace > build.log 2>&1
+        run: gradle assembleDebug --stacktrace -Pandroid.useAndroidX=true -Pandroid.enableJetifier=true > build.log 2>&1
 
       - name: SHOW ERROR (copy this)
         if: steps.build.outcome == 'failure'
