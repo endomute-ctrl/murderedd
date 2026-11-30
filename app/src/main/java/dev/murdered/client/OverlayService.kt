@@ -38,6 +38,7 @@ private const val MC_PACKAGE = "com.mojang.minecraftpe"
 
 private const val K_CROSS = "crosshair"
 private const val K_VIG = "vignette"
+private const val K_BRIGHT = "fullbright"
 private const val K_AUTOHIDE = "autohide"
 private const val K_AWAKE = "awake"
 private const val K_HUD = "hud"
@@ -45,8 +46,7 @@ private const val K_FPS = "fps"
 private const val K_PING = "ping"
 
 // Menu colours
-private val ACCENT = Color.parseColor("#1E3A8A")   // dark navy: selected tab, toggles, main button
-private val ACCENT_SOFT = Color.parseColor("#14284F")
+private val ACCENT = Color.parseColor("#1E3A8A")
 private val TRACK_OFF = Color.parseColor("#2A2A30")
 private val GRAY = Color.parseColor("#8E8E96")
 private val CARD_TOP = Color.parseColor("#050608")
@@ -74,10 +74,12 @@ class OverlayService : Service() {
     private var menu: View? = null
     private var crosshair: CrosshairView? = null
     private var vignette: VignetteView? = null
+    private var bright: BrightView? = null
 
     private val state = ConcurrentHashMap<String, Boolean>(
         mapOf(
-            K_CROSS to false, K_VIG to false, K_AUTOHIDE to true, K_AWAKE to false,
+            K_CROSS to false, K_VIG to false, K_BRIGHT to false,
+            K_AUTOHIDE to true, K_AWAKE to false,
             K_HUD to true, K_FPS to true, K_PING to true
         )
     )
@@ -100,6 +102,7 @@ class OverlayService : Service() {
             addHud()
             addCrosshair()
             addVignette()
+            addBright()
             addBubble()
             io.scheduleAtFixedRate({ ioTick() }, 0, 1, TimeUnit.SECONDS)
             io.scheduleAtFixedRate({ pingOnce() }, 0, 5, TimeUnit.SECONDS)
@@ -115,10 +118,10 @@ class OverlayService : Service() {
         main.removeCallbacksAndMessages(null)
         io.shutdownNow()
         removeMenuView()
-        listOf<View?>(hud, bubble, crosshair, vignette).forEach { v ->
+        listOf<View?>(hud, bubble, crosshair, vignette, bright).forEach { v ->
             v?.let { try { wm.removeView(it) } catch (_: Exception) {} }
         }
-        hud = null; bubble = null; crosshair = null; vignette = null
+        hud = null; bubble = null; crosshair = null; vignette = null; bright = null
         super.onDestroy()
     }
 
@@ -258,6 +261,7 @@ class OverlayService : Service() {
         bubble?.visibility = if (gameActive && !menuOpen) View.VISIBLE else View.GONE
         crosshair?.visibility = if (gameActive && state[K_CROSS] == true) View.VISIBLE else View.GONE
         vignette?.visibility = if (gameActive && state[K_VIG] == true) View.VISIBLE else View.GONE
+        bright?.visibility = if (gameActive && state[K_BRIGHT] == true) View.VISIBLE else View.GONE
         val awake = state[K_AWAKE] == true
         hud?.keepScreenOn = awake
         bubble?.keepScreenOn = awake
@@ -314,6 +318,20 @@ class OverlayService : Service() {
             Gravity.CENTER
         )
         vignette = v
+        wm.addView(v, lp)
+    }
+
+    private fun addBright() {
+        val v = BrightView(this).apply { visibility = View.GONE }
+        val lp = overlayParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            Gravity.CENTER
+        )
+        bright = v
         wm.addView(v, lp)
     }
 
@@ -492,6 +510,7 @@ class OverlayService : Service() {
     }
 
     private fun visualPage(): View = page {
+        addView(row("Fullbright", K_BRIGHT))
         addView(row("Crosshair", K_CROSS))
         addView(row("Vignette", K_VIG))
     }
@@ -615,6 +634,21 @@ private class VignetteView(c: Context) : View(c) {
             Shader.TileMode.CLAMP
         )
         c.drawRect(0f, 0f, w, h, p)
+    }
+}
+
+/**
+ * Fullbright filter: a single flat screen-blend layer that lifts dark tones.
+ * It only redraws when shown, with no blur and no per-frame work.
+ */
+private class BrightView(c: Context) : View(c) {
+    private val p = Paint().apply {
+        color = Color.argb(70, 255, 255, 255)
+        if (Build.VERSION.SDK_INT >= 29) blendMode = BlendMode.SCREEN
+    }
+
+    override fun onDraw(c: Canvas) {
+        c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), p)
     }
 }
 
