@@ -1,7 +1,15 @@
 cmake_minimum_required(VERSION 3.22.1)
 project("murdered")
 
+include(FetchContent)
+FetchContent_Declare(
+    dobby
+    GIT_REPOSITORY https://github.com/jmpews/Dobby.git
+    GIT_TAG master
+)
+FetchContent_MakeAvailable(dobby)
+
 add_library(murdered SHARED native-lib.cpp)
 
 find_library(log-lib log)
-target_link_libraries(murdered ${log-lib} android)
+target_link_libraries(murdered ${log-lib} android dobby)
