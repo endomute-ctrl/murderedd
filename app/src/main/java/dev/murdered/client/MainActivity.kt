@@ -11,6 +11,7 @@ import android.graphics.*
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.util.TypedValue
 import android.view.*
 import android.view.animation.AccelerateDecelerateInterpolator
@@ -65,7 +66,6 @@ class MainActivity : Activity() {
         val root = FrameLayout(this)
         root.addView(BackgroundView(this), FrameLayout.LayoutParams(-1, -1))
 
-        // Title
         val title = TextView(this).apply {
             text = "Murdered Client"
             gravity = Gravity.CENTER
@@ -78,7 +78,6 @@ class MainActivity : Activity() {
             setMargins(0, dpi(40f), 0, 0)
         })
 
-        // Center stack: launch button and loading state share the same spot
         val center = FrameLayout(this)
 
         button = TextView(this).apply {
@@ -150,7 +149,6 @@ class MainActivity : Activity() {
 
         root.addView(center, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
 
-        // Telegram icon, bottom centre
         val tg = TelegramIcon(this).apply {
             isClickable = true
             setOnClickListener {
@@ -165,4 +163,105 @@ class MainActivity : Activity() {
             setMargins(0, 0, 0, dpi(24f))
         })
 
-        // Intro: fade + settle
+        listOf(title, center, tg).forEachIndexed { i, v ->
+            v.alpha = 0f; v.scaleX = 1.06f; v.scaleY = 1.06f
+            v.animate().alpha(1f).scaleX(1f).scaleY(1f).setStartDelay(150L + i * 120L).setDuration(560).start()
+        }
+        return root
+    }
+
+    private fun resetUi() {
+        button.visibility = View.VISIBLE
+        button.alpha = 1f
+        loadBox.visibility = View.GONE
+        fill.scaleX = 0f
+        percent.text = "0%"
+    }
+
+    private fun launchMinecraft() {
+        if (busy) return
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "Разреши «Отображение поверх других приложений» и нажми LAUNCH снова", Toast.LENGTH_LONG).show()
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            return
+        }
+        val gameIntent = packageManager.getLaunchIntentForPackage(MC_PACKAGE)
+        if (gameIntent == null) {
+            Toast.makeText(this, "Minecraft Bedrock не установлен", Toast.LENGTH_SHORT).show()
+            return
+        }
+        busy = true
+
+        button.animate().alpha(0f).setDuration(200).withEndAction {
+            button.visibility = View.GONE
+            loadBox.alpha = 0f
+            loadBox.visibility = View.VISIBLE
+            loadBox.animate().alpha(1f).setDuration(200).start()
+
+            ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = LOAD_MS
+                interpolator = AccelerateDecelerateInterpolator()
+                addUpdateListener {
+                    val f = it.animatedValue as Float
+                    fill.scaleX = f
+                    percent.text = "${(f * 100).toInt()}%"
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        window.decorView.postDelayed({
+                            this@MainActivity.startForegroundService(Intent(this@MainActivity, OverlayService::class.java))
+                            this@MainActivity.startActivity(gameIntent)
+                            this@MainActivity.overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
+                        }, 300)
+                    }
+                })
+                start()
+            }
+        }.start()
+    }
+}
+
+/** Near-black base with soft grey light blooms. */
+class BackgroundView(c: Context) : View(c) {
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    override fun onDraw(c: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        c.drawColor(Color.parseColor("#0A0A0C"))
+        val m = maxOf(w, h)
+        blob(c, w * 0.22f, h * 0.22f, m * 0.45f, 0x2AFFFFFF)
+        blob(c, w * 0.78f, h * 0.18f, m * 0.40f, 0x14FFFFFF)
+        blob(c, w * 0.55f, h * 0.85f, m * 0.50f, 0x22FFFFFF)
+        blob(c, w * 0.10f, h * 0.90f, m * 0.35f, 0x10FFFFFF)
+    }
+
+    private fun blob(c: Canvas, cx: Float, cy: Float, r: Float, color: Int) {
+        p.shader = RadialGradient(cx, cy, r, intArrayOf(color, color and 0x00FFFFFF), null, Shader.TileMode.CLAMP)
+        c.drawCircle(cx, cy, r, p)
+    }
+}
+
+/** Telegram paper-plane icon. */
+class TelegramIcon(c: Context) : View(c) {
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    override fun onDraw(c: Canvas) {
+        val s = width.toFloat()
+        p.color = Color.parseColor("#229ED9")
+        c.drawCircle(s / 2f, s / 2f, s / 2f, p)
+        val plane = Path().apply {
+            moveTo(s * 0.22f, s * 0.48f)
+            lineTo(s * 0.74f, s * 0.28f)
+            lineTo(s * 0.64f, s * 0.74f)
+            lineTo(s * 0.48f, s * 0.62f)
+            lineTo(s * 0.40f, s * 0.70f)
+            lineTo(s * 0.41f, s * 0.56f)
+            lineTo(s * 0.66f, s * 0.36f)
+            lineTo(s * 0.38f, s * 0.53f)
+            close()
+        }
+        p.color = Color.WHITE
+        c.drawPath(plane, p)
+    }
+}
