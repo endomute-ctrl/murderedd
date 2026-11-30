@@ -1,18 +1,23 @@
 package dev.murdered.client
 
+import android.app.AppOpsManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.app.usage.UsageEvents
+import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.Process
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.*
@@ -20,43 +25,63 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 private const val CH_ID = "murdered_overlay"
 private const val PING_HOST = "1.1.1.1"
+private const val MC_PACKAGE = "com.mojang.minecraftpe"
+
+private const val K_CROSS = "crosshair"
+private const val K_VIG = "vignette"
+private const val K_AUTOHIDE = "autohide"
+private const val K_AWAKE = "awake"
+private const val K_HUD = "hud"
+private const val K_FPS = "fps"
+private const val K_PING = "ping"
+private const val K_CLOCK = "clock"
+private const val K_BATT = "batt"
+
+// Menu accent colour. Replace with the colour you choose.
+private val ACCENT = Color.WHITE
 private val GRAY = Color.parseColor("#8E8E96")
-private val DIM = Color.parseColor("#9A9AA3")
+
+private fun heavy(): Typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+private fun bold(): Typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
 
 class OverlayService : Service() {
     private lateinit var wm: WindowManager
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadScheduledExecutor()
 
-    @Volatile private var running = false
     @Volatile private var pingMs = -1
     private var fps = 0
     private var frames = 0
     private var fpsStart = 0L
+    private var fpsRunning = false
+    private var lastFg: String? = null
+    private var gameActive = true
+    private var started = false
 
     private var hud: TextView? = null
     private var bubble: MBubble? = null
     private var menu: View? = null
-    private var hudEnabled = true
+    private var crosshair: CrosshairView? = null
+    private var vignette: VignetteView? = null
 
-    // Visual module toggles: placeholders, not wired to anything yet
-    private val visualState = linkedMapOf(
-        "Animations" to true,
-        "Armor Color" to false,
-        "Atmosphere" to false,
-        "Block Overlay" to false,
-        "Crosshair" to true,
-        "Custom Hand" to false,
-        "Body Glow" to false,
-        "Arrow Nametag" to false
+    private val state = ConcurrentHashMap<String, Boolean>(
+        mapOf(
+            K_CROSS to false, K_VIG to false, K_AUTOHIDE to true, K_AWAKE to false,
+            K_HUD to true, K_FPS to true, K_PING to true, K_CLOCK to false, K_BATT to false
+        )
     )
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -72,25 +97,30 @@ class OverlayService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        if (running) return START_STICKY
-        running = true
-        addHud()
-        addBubble()
-        Choreographer.getInstance().postFrameCallback(frameCb)
-        io.scheduleAtFixedRate({ pingTick() }, 0, 2, TimeUnit.SECONDS)
-        main.post(hudTick)
+        if (!started) {
+            started = true
+            addHud()
+            addCrosshair()
+            addVignette()
+            addBubble()
+            io.scheduleAtFixedRate({ ioTick() }, 0, 1, TimeUnit.SECONDS)
+            io.scheduleAtFixedRate({ pingOnce() }, 0, 5, TimeUnit.SECONDS)
+            main.post(hudTick)
+            refresh()
+        }
         return START_STICKY
     }
 
     override fun onDestroy() {
-        running = false
-        Choreographer.getInstance().removeFrameCallback(frameCb)
+        started = false
+        setFpsCounting(false)
         main.removeCallbacksAndMessages(null)
         io.shutdownNow()
-        listOf<View?>(hud, bubble, menu).forEach { v ->
+        removeMenuView()
+        listOf<View?>(hud, bubble, crosshair, vignette).forEach { v ->
             v?.let { try { wm.removeView(it) } catch (_: Exception) {} }
         }
-        hud = null; bubble = null; menu = null
+        hud = null; bubble = null; crosshair = null; vignette = null
         super.onDestroy()
     }
 
@@ -126,11 +156,52 @@ class OverlayService : Service() {
         }
     }
 
-    // ---------- Data sources ----------
+    // ---------- Foreground detection ----------
+
+    private fun hasUsageAccess(): Boolean {
+        val ops = getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+        @Suppress("DEPRECATION")
+        val mode = ops.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName)
+        return mode == AppOpsManager.MODE_ALLOWED
+    }
+
+    private fun updateForeground() {
+        if (!hasUsageAccess()) return
+        try {
+            val usm = getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+            val now = System.currentTimeMillis()
+            val from = if (lastFg == null) now - 86_400_000L else now - 3_000L
+            val events = usm.queryEvents(from, now)
+            val e = UsageEvents.Event()
+            while (events.hasNextEvent()) {
+                events.getNextEvent(e)
+                if (e.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND) lastFg = e.packageName
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun computeGameActive(): Boolean {
+        if (state[K_AUTOHIDE] != true || !hasUsageAccess()) return true
+        val fg = lastFg ?: return true
+        return fg == MC_PACKAGE || fg == packageName
+    }
+
+    private fun ioTick() {
+        updateForeground()
+        val active = computeGameActive()
+        main.post {
+            if (active != gameActive) {
+                gameActive = active
+                refresh()
+            }
+        }
+    }
+
+    // ---------- Data ----------
 
     private val frameCb = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
-            if (!running) return
+            if (!fpsRunning) return
             if (fpsStart == 0L) fpsStart = frameTimeNanos
             frames++
             if (frameTimeNanos - fpsStart >= 1_000_000_000L) {
@@ -142,7 +213,21 @@ class OverlayService : Service() {
         }
     }
 
-    private fun pingTick() {
+    private fun setFpsCounting(on: Boolean) {
+        if (on == fpsRunning) return
+        fpsRunning = on
+        if (on) {
+            fpsStart = 0L
+            frames = 0
+            Choreographer.getInstance().postFrameCallback(frameCb)
+        } else {
+            Choreographer.getInstance().removeFrameCallback(frameCb)
+            fps = 0
+        }
+    }
+
+    private fun pingOnce() {
+        if (state[K_PING] != true) return
         pingMs = try {
             val t0 = System.nanoTime()
             Socket().use { it.connect(InetSocketAddress(PING_HOST, 443), 2000) }
@@ -152,29 +237,54 @@ class OverlayService : Service() {
         }
     }
 
+    private fun batteryPct(): Int =
+        (getSystemService(Context.BATTERY_SERVICE) as BatteryManager)
+            .getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+
+    private fun updateHudText() {
+        val tv = hud ?: return
+        val parts = ArrayList<String>()
+        parts += "murderedvisual"
+        if (state[K_FPS] == true) parts += if (fps > 0) "$fps FPS" else "-- FPS"
+        if (state[K_PING] == true) parts += if (pingMs >= 0) "$pingMs ms" else "-- ms"
+        if (state[K_CLOCK] == true) parts += SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+        if (state[K_BATT] == true) parts += "${batteryPct()}%"
+        tv.text = parts.joinToString("  |  ")
+    }
+
     private val hudTick = object : Runnable {
         override fun run() {
-            if (!running) return
-            val fpsText = if (fps > 0) fps.toString() else "--"
-            val pingText = if (pingMs >= 0) "$pingMs ms" else "-- ms"
-            hud?.text = "murderedvisual  |  $fpsText FPS  |  $pingText"
-            main.postDelayed(this, 500)
+            updateHudText()
+            main.postDelayed(this, 1000)
         }
     }
 
-    // ---------- HUD ----------
+    // ---------- Views ----------
+
+    private fun refresh() {
+        if (!gameActive) removeMenuView()
+        val menuOpen = menu != null
+        hud?.visibility = if (gameActive && state[K_HUD] == true) View.VISIBLE else View.GONE
+        bubble?.visibility = if (gameActive && !menuOpen) View.VISIBLE else View.GONE
+        crosshair?.visibility = if (gameActive && state[K_CROSS] == true) View.VISIBLE else View.GONE
+        vignette?.visibility = if (gameActive && state[K_VIG] == true) View.VISIBLE else View.GONE
+        val awake = state[K_AWAKE] == true
+        hud?.keepScreenOn = awake
+        bubble?.keepScreenOn = awake
+        setFpsCounting(gameActive && state[K_HUD] == true && state[K_FPS] == true)
+        updateHudText()
+    }
 
     private fun addHud() {
         val tv = TextView(this).apply {
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = heavy()
             letterSpacing = 0.04f
             setPadding(dpi(12f), dpi(6f), dpi(12f), dpi(6f))
             background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(12f)
-                setColor(Color.argb(150, 0, 0, 0))
+                setColor(Color.argb(160, 0, 0, 0))
             }
         }
         val lp = overlayParams(
@@ -189,7 +299,33 @@ class OverlayService : Service() {
         wm.addView(tv, lp)
     }
 
-    // ---------- Floating M bubble ----------
+    private fun addCrosshair() {
+        val v = CrosshairView(this).apply { visibility = View.GONE }
+        val lp = overlayParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            Gravity.CENTER
+        )
+        crosshair = v
+        wm.addView(v, lp)
+    }
+
+    private fun addVignette() {
+        val v = VignetteView(this).apply { visibility = View.GONE }
+        val lp = overlayParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            Gravity.CENTER
+        )
+        vignette = v
+        wm.addView(v, lp)
+    }
 
     private fun addBubble() {
         val b = MBubble(this)
@@ -237,8 +373,7 @@ class OverlayService : Service() {
     // ---------- Menu ----------
 
     private fun openMenu() {
-        if (menu != null) return
-        bubble?.visibility = View.GONE
+        if (menu != null || !gameActive) return
         val root = buildMenu()
         val lp = overlayParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
@@ -249,17 +384,22 @@ class OverlayService : Service() {
                 WindowManager.LayoutParams.FLAG_DIM_BEHIND,
             Gravity.CENTER
         ).apply {
-            dimAmount = 0.25f
-            if (Build.VERSION.SDK_INT >= 31) blurBehindRadius = 45
+            dimAmount = 0.35f
+            if (Build.VERSION.SDK_INT >= 31) blurBehindRadius = 40
         }
         menu = root
         wm.addView(root, lp)
+        refresh()
+    }
+
+    private fun removeMenuView() {
+        menu?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        menu = null
     }
 
     private fun closeMenu() {
-        menu?.let { try { wm.removeView(it) } catch (_: Exception) {} }
-        menu = null
-        bubble?.visibility = View.VISIBLE
+        removeMenuView()
+        refresh()
     }
 
     private fun buildMenu(): View {
@@ -268,13 +408,13 @@ class OverlayService : Service() {
 
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dpi(18f), dpi(16f), dpi(18f), dpi(16f))
+            setPadding(dpi(20f), dpi(18f), dpi(20f), dpi(18f))
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
-                intArrayOf(Color.parseColor("#000000"), Color.parseColor("#2A2A2E"), Color.parseColor("#4A4A52"))
+                intArrayOf(Color.parseColor("#000000"), Color.parseColor("#1C1C20"), Color.parseColor("#44444C"))
             ).apply {
-                cornerRadius = dp(22f)
-                setStroke(dpi(1f), Color.argb(60, 255, 255, 255))
+                cornerRadius = dp(26f)
+                setStroke(dpi(1f), Color.argb(50, 255, 255, 255))
             }
             isClickable = true
         }
@@ -285,14 +425,14 @@ class OverlayService : Service() {
             addView(TextView(this@OverlayService).apply {
                 text = "Murdered Client"
                 setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
-                typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
-                letterSpacing = 0.08f
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+                typeface = heavy()
+                letterSpacing = 0.02f
             }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             addView(TextView(this@OverlayService).apply {
                 text = "×"
-                setTextColor(GRAY)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
                 setPadding(dpi(8f), 0, 0, 0)
                 setOnClickListener { closeMenu() }
             })
@@ -303,8 +443,8 @@ class OverlayService : Service() {
         val tabRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             background = GradientDrawable().apply {
-                cornerRadius = dp(14f)
-                setColor(Color.argb(60, 0, 0, 0))
+                cornerRadius = dp(16f)
+                setColor(Color.argb(90, 0, 0, 0))
             }
             setPadding(dpi(4f), dpi(4f), dpi(4f), dpi(4f))
         }
@@ -315,26 +455,26 @@ class OverlayService : Service() {
                 val on = k == i
                 tv.setTextColor(if (on) Color.BLACK else GRAY)
                 tv.background = GradientDrawable().apply {
-                    cornerRadius = dp(10f)
-                    setColor(if (on) Color.WHITE else Color.TRANSPARENT)
+                    cornerRadius = dp(12f)
+                    setColor(if (on) ACCENT else Color.TRANSPARENT)
                 }
             }
             body.removeAllViews()
             val content = when (i) {
-                0 -> visualList()
-                1 -> utilitiesList()
-                else -> hudList()
+                0 -> visualPage()
+                1 -> utilitiesPage()
+                else -> hudPage()
             }
-            body.addView(content, FrameLayout.LayoutParams(-1, dpi(230f)))
+            body.addView(content, FrameLayout.LayoutParams(-1, -1))
         }
 
         tabNames.forEachIndexed { i, name ->
             val tv = TextView(this).apply {
                 text = name
                 gravity = Gravity.CENTER
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setPadding(0, dpi(9f), 0, dpi(9f))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                typeface = heavy()
+                setPadding(0, dpi(10f), 0, dpi(10f))
                 setOnClickListener { showTab(i) }
             }
             tabViews += tv
@@ -342,15 +482,15 @@ class OverlayService : Service() {
         }
 
         card.addView(header)
-        card.addView(tabRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dpi(14f) })
-        card.addView(body, LinearLayout.LayoutParams(-1, dpi(230f)).apply { topMargin = dpi(10f) })
+        card.addView(tabRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dpi(16f) })
+        card.addView(body, LinearLayout.LayoutParams(-1, dpi(260f)).apply { topMargin = dpi(12f) })
 
-        root.addView(card, FrameLayout.LayoutParams(dp(330f).toInt(), -2, Gravity.CENTER))
+        root.addView(card, FrameLayout.LayoutParams(dp(340f).toInt(), -2, Gravity.CENTER))
         showTab(0)
         return root
     }
 
-    // ---------- Tab content ----------
+    // ---------- Tab pages ----------
 
     private fun page(build: LinearLayout.() -> Unit): View {
         val col = LinearLayout(this).apply {
@@ -361,60 +501,75 @@ class OverlayService : Service() {
         return ScrollView(this).apply { addView(col) }
     }
 
-    private fun visualList(): View = page {
-        visualState.forEach { (name, on) ->
-            addView(row(name, on) { visualState[name] = it })
-        }
+    private fun visualPage(): View = page {
+        addView(row("Crosshair", K_CROSS))
+        addView(row("Vignette", K_VIG))
     }
 
-    private fun utilitiesList(): View = page {
-        listOf("Coordinates", "Auto Sprint", "Fullbright").forEach { name ->
-            addView(row(name, false) {})
-        }
-    }
-
-    private fun hudList(): View = page {
-        addView(row("Показывать HUD", hudEnabled) { on ->
-            hudEnabled = on
-            hud?.visibility = if (on) View.VISIBLE else View.INVISIBLE
+    private fun utilitiesPage(): View = page {
+        addView(row("Auto-hide outside game", K_AUTOHIDE) { on ->
+            if (on && !hasUsageAccess()) {
+                Toast.makeText(
+                    this@OverlayService,
+                    "Разреши «Доступ к использованию» для Murdered Client",
+                    Toast.LENGTH_LONG
+                ).show()
+                startActivity(
+                    Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
         })
+        addView(row("Keep screen awake", K_AWAKE))
+    }
+
+    private fun hudPage(): View = page {
+        addView(row("Show HUD", K_HUD))
+        addView(row("FPS", K_FPS))
+        addView(row("Ping", K_PING))
+        addView(row("Clock", K_CLOCK))
+        addView(row("Battery", K_BATT))
         addView(TextView(this@OverlayService).apply {
-            text = "Выключить оверлей"
+            text = "Disable overlay"
             gravity = Gravity.CENTER
             setTextColor(Color.BLACK)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = heavy()
             background = GradientDrawable().apply {
                 cornerRadius = dp(50f)
-                setColor(Color.WHITE)
+                setColor(ACCENT)
             }
-            setOnClickListener { this@OverlayService.stopSelf() }
-        }, LinearLayout.LayoutParams(-1, dpi(44f)).apply { topMargin = dpi(18f) })
+            setOnClickListener { stopSelf() }
+        }, LinearLayout.LayoutParams(-1, dpi(46f)).apply { topMargin = dpi(20f) })
     }
 
-    private fun row(name: String, on: Boolean, onChange: (Boolean) -> Unit): View {
+    private fun row(label: String, key: String, after: (Boolean) -> Unit = {}): View {
         val line = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dpi(4f), dpi(10f), dpi(4f), dpi(10f))
+            setPadding(dpi(4f), dpi(12f), dpi(4f), dpi(12f))
         }
         line.addView(TextView(this).apply {
-            text = name
-            setTextColor(if (on) Color.WHITE else DIM)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            text = label
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            typeface = bold()
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         line.addView(TextView(this).apply {
             text = "···"
             setTextColor(GRAY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setPadding(0, 0, dpi(14f), 0)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setPadding(0, 0, dpi(16f), 0)
         })
-        line.addView(ToggleView(this, on, onChange), LinearLayout.LayoutParams(dpi(44f), dpi(24f)))
+        line.addView(ToggleView(this, state[key] == true) { on ->
+            state[key] = on
+            after(on)
+            refresh()
+        }, LinearLayout.LayoutParams(dpi(46f), dpi(26f)))
         return line
     }
 }
 
-/** Black/white pill toggle. Track white when on, grey when off. */
+/** Accent-coloured pill toggle with a black knob, like the reference. */
 private class ToggleView(c: Context, var on: Boolean, private val onChange: (Boolean) -> Unit) : View(c) {
     private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val knobPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -432,11 +587,46 @@ private class ToggleView(c: Context, var on: Boolean, private val onChange: (Boo
         val w = width.toFloat()
         val h = height.toFloat()
         val r = h / 2f
-        trackPaint.color = if (on) Color.WHITE else Color.parseColor("#3A3A42")
+        trackPaint.color = if (on) ACCENT else Color.parseColor("#3A3A42")
         c.drawRoundRect(RectF(0f, 0f, w, h), r, r, trackPaint)
         val kx = if (on) w - r else r
         knobPaint.color = if (on) Color.BLACK else Color.parseColor("#9A9AA3")
         c.drawCircle(kx, h / 2f, r - h * 0.12f, knobPaint)
+    }
+}
+
+/** Small white crosshair drawn at the screen centre. */
+private class CrosshairView(c: Context) : View(c) {
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+
+    override fun onDraw(c: Canvas) {
+        val d = resources.displayMetrics.density
+        val cx = width / 2f
+        val cy = height / 2f
+        val gap = 4f * d
+        val len = 9f * d
+        val th = 1.5f * d
+        c.drawRect(cx - th / 2, cy - gap - len, cx + th / 2, cy - gap, p)
+        c.drawRect(cx - th / 2, cy + gap, cx + th / 2, cy + gap + len, p)
+        c.drawRect(cx - gap - len, cy - th / 2, cx - gap, cy + th / 2, p)
+        c.drawRect(cx + gap, cy - th / 2, cx + gap + len, cy + th / 2, p)
+    }
+}
+
+/** Dark edges around the screen. Transparent in the centre. */
+private class VignetteView(c: Context) : View(c) {
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    override fun onDraw(c: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        p.shader = RadialGradient(
+            w / 2f, h / 2f, maxOf(w, h) * 0.7f,
+            intArrayOf(Color.TRANSPARENT, Color.TRANSPARENT, Color.argb(170, 0, 0, 0)),
+            floatArrayOf(0f, 0.6f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        c.drawRect(0f, 0f, w, h, p)
     }
 }
 
