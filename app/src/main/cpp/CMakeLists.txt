@@ -1,6 +1,12 @@
 cmake_minimum_required(VERSION 3.22.1)
 project("murdered")
 
+set(CMAKE_CXX_STANDARD 17)
+
+# Dobby: собираем статически и без лишнего
+set(DOBBY_GENERATE_SHARED OFF CACHE BOOL "" FORCE)
+set(DOBBY_DEBUG OFF CACHE BOOL "" FORCE)
+
 include(FetchContent)
 FetchContent_Declare(
     dobby
